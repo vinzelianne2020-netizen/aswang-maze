@@ -6,7 +6,8 @@ const DIRECTIONS = [
 ];
 
 export function createMazeProps(level) {
-  const reserved = [level.start, level.exit, ...level.keys, ...level.spawns];
+  const landmarks = level.architecture?.landmarks || [];
+  const reserved = [level.start, level.exit, ...level.keys, ...level.spawns, ...landmarks];
   const floors = [];
   for (let y = 1; y < level.height - 1; y++) {
     for (let x = 1; x < level.width - 1; x++) {
@@ -21,7 +22,15 @@ export function createMazeProps(level) {
   }
   floors.sort((a, b) => a.hash - b.hash);
 
-  const props = [];
+  const props = landmarks.map((landmark) => ({
+    type: "landmark",
+    zone: landmark.zone,
+    x: landmark.x,
+    y: landmark.y,
+    rotation: 0,
+    hideable: false,
+    radius: 0.52
+  }));
   const occupied = reserved.map((point) => ({ x: point.x, y: point.y }));
   const selectedCells = new Set();
   const addProp = (cell, type) => {

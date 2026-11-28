@@ -1,4 +1,5 @@
 import { apiRequest } from "../api.js";
+import { generateFacility } from "./architecture.js";
 
 export function parseMapData(mapData) {
   const rows = mapData.trim().split("\n");
@@ -40,9 +41,8 @@ export function parseMapData(mapData) {
 export async function loadLevel(levelId) {
   const level = await apiRequest(`/api/levels/${levelId}`);
   const parsed = parseMapData(level.mapData);
-
-  return {
+  return generateFacility({
     ...level,
     ...parsed
-  };
+  });
 }

@@ -1058,7 +1058,7 @@ function startGame(level, progress = []) {
         if (previousState !== enemy.state) {
           if (enemy.state === "CHASE") {
             horrorAudio.playEnemyCue(enemy.x, enemy.y, "scream");
-          } else if (enemy.state === "INVESTIGATE" && previousState !== undefined) {
+          } else if (enemy.state === "STALK" || enemy.state === "INVESTIGATE") {
             horrorAudio.playEnemyCue(enemy.x, enemy.y, "whisper");
           }
           enemyAudioStates.set(enemy, enemy.state);
@@ -1121,6 +1121,7 @@ function startGame(level, progress = []) {
       );
       nearestDistance = Math.min(nearestDistance, distance);
       if (enemy.state === "CHASE") chaseTension = 0.7;
+      else if (enemy.state === "STALK") chaseTension = Math.max(chaseTension, 0.3);
     }
     const distanceTension =
       nearestDistance === Infinity

@@ -1,6 +1,10 @@
 import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
+import { clone as cloneSkinnedModel } from "three/examples/jsm/utils/SkeletonUtils.js";
 import { DEFAULT_SETTINGS } from "./settings.js";
+import aswangModelUrl from "../../models/aswang_rigged.glb?url";
+
+const ASWANG_SCALE = 3;
 
 export class ThreeRenderer {
   constructor(canvas) {
@@ -25,16 +29,36 @@ export class ThreeRenderer {
     this.renderer.setSize(window.innerWidth, window.innerHeight);
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
     this.renderer.shadowMap.enabled = true;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.05;
     this.renderer.physicallyCorrectLights = true;
+    this.graphicsQuality = DEFAULT_SETTINGS.quality;
+    this.adaptiveResolutionScale = 1;
+    this.renderPixelRatio = 0;
+    this.renderWidth = 0;
+    this.renderHeight = 0;
+    this.resolutionSampleElapsed = 0;
+    this.resolutionSampleFrames = 0;
+    this.mazeLights = [];
+    this.wallMaterials = [];
+    this.floorMaterial = null;
+    this.wetFloorMesh = null;
     this.applySettings(DEFAULT_SETTINGS);
 
-    this.scene.add(new THREE.AmbientLight("#8a8299", 0.12));
-    const fillLight = new THREE.HemisphereLight("#9eb6d9", "#160d12", 0.3);
+    this.scene.add(new THREE.AmbientLight("#a8aabd", 0.58));
+    const fillLight = new THREE.HemisphereLight("#d3dcf0", "#302721", 1.15);
     this.scene.add(fillLight);
+    this.environmentLight = new THREE.DirectionalLight("#c4cce0", 0.4);
+    this.environmentLight.castShadow = true;
+    this.environmentLight.shadow.mapSize.set(512, 512);
+    this.environmentLight.shadow.autoUpdate = false;
+    this.environmentLight.shadow.camera.near = 0.5;
+    this.environmentLight.shadow.camera.far = 100;
+    this.environmentLight.shadow.bias = -0.00015;
+    this.environmentLight.shadow.normalBias = 0.025;
+    this.scene.add(this.environmentLight, this.environmentLight.target);
 
     this.flashlight = new THREE.SpotLight(
       "#dbe3ff",
@@ -85,6 +109,7 @@ export class ThreeRenderer {
     this.camera.add(this.muzzleLight);
     this.movementPhase = 0;
     this.movementBlend = 0;
+    this.sprintBlend = 0;
     this.cameraBaseY = 1.6;
     this.viewModelLight = new THREE.PointLight("#ffc48a", 0, 2.5, 2);
     this.viewModelLight.position.set(0, 0.04, -0.65);
@@ -100,6 +125,7 @@ export class ThreeRenderer {
     this.enemyActions = new Map();
     this.enemyModelTemplate = null;
     this.enemyModelLoading = null;
+    this.enemyGroundOffset = 0;
     this.loadEnemyModel();
     this.keyMeshes = new Map();
     this.pickupMeshes = new Map();
@@ -111,58 +137,114 @@ export class ThreeRenderer {
   buildMaze(level, props = []) {
     if (this.mazeGroup) this.scene.remove(this.mazeGroup);
     this.mazeLights = [];
+    this.wetFloorMesh = null;
     const fogDistance = level.fogDistance || 8;
-    this.scene.fog.density = 0.075 * Math.pow(8 / fogDistance, 2);
+    this.scene.fog.density = Math.max(
+      0.004,
+      Math.min(0.014, 0.008 * Math.pow(8 / fogDistance, 0.65))
+    );
+    const shadowExtent = Math.max(level.width, level.height) / 2 + 4;
+    const shadowCamera = this.environmentLight.shadow.camera;
+    shadowCamera.left = -shadowExtent;
+    shadowCamera.right = shadowExtent;
+    shadowCamera.top = shadowExtent;
+    shadowCamera.bottom = -shadowExtent;
+    shadowCamera.updateProjectionMatrix();
+    this.environmentLight.target.position.set(level.width / 2, 0, level.height / 2);
+    this.environmentLight.position.set(
+      level.width / 2 + 22,
+      32,
+      level.height / 2 + 22
+    );
     this.mazeGroup = new THREE.Group();
     this.scene.add(this.mazeGroup);
 
     const wallGeometry = new THREE.BoxGeometry(1, 3, 1);
-    const wallTexture = this.createWallTexture();
-    const wallMaterial = new THREE.MeshStandardMaterial({
-      color: "#77727b",
-      map: wallTexture,
-      bumpMap: wallTexture,
-      bumpScale: 0.055,
-      roughness: 0.98,
-      metalness: 0.02
+    const wallMaterials = Array.from({ length: 3 }, () => {
+      const wallTexture = this.createWallTexture();
+      return new THREE.MeshStandardMaterial({
+        color: "#f2eee7",
+        map: wallTexture,
+        bumpMap: wallTexture,
+        bumpScale: 0.09,
+        roughness: 0.98,
+        metalness: 0.02
+      });
     });
+    this.wallMaterials = wallMaterials;
     const bloodMaterials = this.createBloodMaterials();
+    const floorBloodMaterial = this.createFloorBloodMaterial();
 
-    const wallCount = level.map.reduce(
-      (count, row) => count +
-        row.reduce((rowCount, tile) => rowCount + (tile === 1 ? 1 : 0), 0),
-      0
-    );
-    const walls = new THREE.InstancedMesh(
-      wallGeometry,
-      wallMaterial,
-      wallCount
-    );
-    walls.castShadow = true;
-    walls.receiveShadow = true;
+    const wallVariantAt = (x, y) =>
+      ((Math.imul(x + 7, 73856093) ^ Math.imul(y + 13, 19349663)) >>> 0) % wallMaterials.length;
+    const wallCounts = new Array(wallMaterials.length).fill(0);
+    for (let y = 0; y < level.height; y++) {
+      for (let x = 0; x < level.width; x++) {
+        if (level.map[y][x] === 1) wallCounts[wallVariantAt(x, y)]++;
+      }
+    }
+    const walls = wallMaterials.map((material, variant) => {
+      const mesh = new THREE.InstancedMesh(wallGeometry, material, wallCounts[variant]);
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      mesh.userData.surfaceType = "plaster";
+      this.mazeGroup.add(mesh);
+      return mesh;
+    });
+    const wallIndices = new Array(wallMaterials.length).fill(0);
 
+    const zoneColors = new Map(
+      (level.architecture?.zones || []).map((zone) => [zone.id, new THREE.Color(zone.color)])
+    );
+    const wallColor = new THREE.Color();
+    const white = new THREE.Color("#ffffff");
     const matrix = new THREE.Matrix4();
-    let wallIndex = 0;
     const wallCells = [];
     for (let y = 0; y < level.height; y++) {
       for (let x = 0; x < level.width; x++) {
         if (level.map[y][x] !== 1) continue;
+        const variant = wallVariantAt(x, y);
+        const wallsForVariant = walls[variant];
+        const wallIndex = wallIndices[variant]++;
         matrix.makeTranslation(x + 0.5, 1.5, y + 0.5);
-        walls.setMatrixAt(wallIndex++, matrix);
+        wallsForVariant.setMatrixAt(wallIndex, matrix);
+        const zone = [
+          level.architecture?.zoneMap?.[y - 1]?.[x],
+          level.architecture?.zoneMap?.[y + 1]?.[x],
+          level.architecture?.zoneMap?.[y]?.[x - 1],
+          level.architecture?.zoneMap?.[y]?.[x + 1]
+        ].find((neighbor) => neighbor && zoneColors.has(neighbor));
+        if (zone) {
+          const variation = 0.86 + ((Math.imul(x + 11, 73856093) ^
+            Math.imul(y + 17, 19349663)) >>> 0) % 100 / 1000;
+          wallsForVariant.setColorAt(
+            wallIndex,
+            wallColor.copy(zoneColors.get(zone)).lerp(white, 0.3)
+              .multiplyScalar(variation)
+          );
+        }
         wallCells.push({ x, y });
       }
     }
-    walls.instanceMatrix.needsUpdate = true;
-    this.mazeGroup.add(walls);
-    walls.userData.surfaceType = "plaster";
-    this.addBloodDecals(level, wallCells, bloodMaterials);
+    for (const wallsForVariant of walls) {
+      wallsForVariant.instanceMatrix.needsUpdate = true;
+      if (wallsForVariant.instanceColor) wallsForVariant.instanceColor.needsUpdate = true;
+    }
+    this.addBloodDecals(level, wallCells, bloodMaterials, floorBloodMaterial);
+    this.addWaterPipes(level);
 
+    const floorTexture = this.createFloorTexture(level);
+    this.floorMaterial = new THREE.MeshStandardMaterial({
+      color: "#ffffff",
+      map: floorTexture,
+      bumpMap: floorTexture,
+      bumpScale: 0.055,
+      roughness: 0.94,
+      metalness: 0.02
+    });
     const floor = new THREE.Mesh(
       new THREE.PlaneGeometry(level.width, level.height),
-      new THREE.MeshStandardMaterial({
-        color: "#111119",
-        roughness: 1
-      })
+      this.floorMaterial
     );
     floor.rotation.x = -Math.PI / 2;
     floor.position.set(level.width / 2, 0, level.height / 2);
@@ -170,10 +252,31 @@ export class ThreeRenderer {
     floor.userData.surfaceType = "stone";
     this.mazeGroup.add(floor);
 
+    for (const node of level.architecture?.nodes || []) {
+      const zoneColor = zoneColors.get(node.zone);
+      if (!zoneColor) continue;
+      const zoneFloor = new THREE.Mesh(
+        new THREE.PlaneGeometry(node.halfWidth * 2 + 1, node.halfHeight * 2 + 1),
+        new THREE.MeshStandardMaterial({
+          color: zoneColor,
+          roughness: node.zone === "flooded" ? 0.28 : 0.9,
+          metalness: node.zone === "flooded" ? 0.12 : 0,
+          transparent: true,
+          opacity: node.zone === "flooded" ? 0.2 : node.zone === "ritual" ? 0.17 : 0.12,
+          depthWrite: false
+        })
+      );
+      zoneFloor.rotation.x = -Math.PI / 2;
+      zoneFloor.position.set(node.x + 0.5, 0.006, node.y + 0.5);
+      zoneFloor.receiveShadow = true;
+      this.mazeGroup.add(zoneFloor);
+    }
+    this.addWetFloorDetails(level);
+
     const ceiling = new THREE.Mesh(
       new THREE.PlaneGeometry(level.width, level.height),
       new THREE.MeshStandardMaterial({
-        color: "#09090e",
+        color: "#3d3940",
         roughness: 1,
         side: THREE.DoubleSide
       })
@@ -188,6 +291,133 @@ export class ThreeRenderer {
     this.createExitDoor(level);
     this.addMazeLights(level);
     this.createFlickerLight();
+    this.environmentLight.shadow.needsUpdate = true;
+  }
+
+  addWetFloorDetails(level) {
+    const floodedRooms = (level.architecture?.nodes || [])
+      .filter((node) => node.zone === "flooded");
+    if (floodedRooms.length === 0) return;
+
+    const puddleMaterial = new THREE.MeshStandardMaterial({
+      color: "#314448",
+      roughness: 0.16,
+      metalness: 0.22,
+      transparent: true,
+      opacity: 0.44,
+      depthWrite: false,
+      side: THREE.DoubleSide
+    });
+    const puddleCount = Math.min(24, floodedRooms.length * 3);
+    const puddles = new THREE.InstancedMesh(
+      new THREE.CircleGeometry(1, 20),
+      puddleMaterial,
+      puddleCount
+    );
+    const transform = new THREE.Object3D();
+    let index = 0;
+    for (const room of floodedRooms) {
+      for (let puddle = 0; puddle < 3 && index < puddleCount; puddle++) {
+        const seed = (Math.imul(room.id + 1, 73856093) ^
+          Math.imul(puddle + 9, 19349663)) >>> 0;
+        const offsetX = (((seed & 0xffff) / 0xffff) * 2 - 1) *
+          Math.max(0.45, room.halfWidth - 1);
+        const offsetZ = ((((seed >>> 16) & 0xffff) / 0xffff) * 2 - 1) *
+          Math.max(0.45, room.halfHeight - 1);
+        transform.position.set(room.x + 0.5 + offsetX, 0.014, room.y + 0.5 + offsetZ);
+        transform.rotation.set(-Math.PI / 2, 0, 0);
+        transform.scale.set(
+          0.45 + ((seed >>> 8) & 0xff) / 255,
+          0.28 + ((seed >>> 20) & 0xff) / 255 * 0.65,
+          1
+        );
+        transform.updateMatrix();
+        puddles.setMatrixAt(index++, transform.matrix);
+      }
+    }
+    puddles.count = index;
+    puddles.instanceMatrix.needsUpdate = true;
+    puddles.computeBoundingSphere();
+    puddles.userData.surfaceType = "water";
+    this.mazeGroup.add(puddles);
+    this.wetFloorMesh = puddles;
+  }
+
+  addWaterPipes(level) {
+    const segments = [];
+    for (let y = 1; y < level.height - 1; y++) {
+      for (let x = 1; x < level.width - 1; x++) {
+        if (level.map[y][x] !== 0) continue;
+        if (level.map[y - 1]?.[x] === 1) {
+          segments.push({ x: x + 0.5, z: y + 0.18, axis: "x", tileX: x, tileY: y });
+        }
+        if (level.map[y + 1]?.[x] === 1) {
+          segments.push({ x: x + 0.5, z: y + 0.82, axis: "x", tileX: x, tileY: y });
+        }
+        if (level.map[y]?.[x - 1] === 1) {
+          segments.push({ x: x + 0.18, y: y + 0.5, z: y + 0.5, axis: "z", tileX: x, tileY: y });
+        }
+        if (level.map[y]?.[x + 1] === 1) {
+          segments.push({ x: x + 0.82, y: y + 0.5, z: y + 0.5, axis: "z", tileX: x, tileY: y });
+        }
+      }
+    }
+
+    if (segments.length === 0) return;
+    const pipeMaterial = new THREE.MeshStandardMaterial({
+      color: "#78634d",
+      roughness: 0.58,
+      metalness: 0.68
+    });
+    const pipe = new THREE.InstancedMesh(
+      new THREE.CylinderGeometry(0.14, 0.14, 1.06, 12),
+      pipeMaterial,
+      segments.length
+    );
+    const clampMaterial = new THREE.MeshStandardMaterial({
+      color: "#a18a69",
+      roughness: 0.46,
+      metalness: 0.78
+    });
+    const clampGeometry = new THREE.TorusGeometry(0.155, 0.025, 6, 12);
+    const shouldClamp = (segment, index) =>
+      (segment.tileX * 3 + segment.tileY * 5 + index) % 4 === 0;
+    const clampCount = segments.reduce(
+      (count, segment, index) => count + Number(shouldClamp(segment, index)),
+      0
+    );
+    const clamps = new THREE.InstancedMesh(
+      clampGeometry,
+      clampMaterial,
+      clampCount
+    );
+    const transform = new THREE.Object3D();
+    let clampIndex = 0;
+    for (let index = 0; index < segments.length; index++) {
+      const segment = segments[index];
+      transform.position.set(segment.x, 2.48, segment.z);
+      transform.rotation.set(
+        segment.axis === "z" ? Math.PI / 2 : 0,
+        0,
+        segment.axis === "x" ? Math.PI / 2 : 0
+      );
+      transform.updateMatrix();
+      pipe.setMatrixAt(index, transform.matrix);
+
+      if (!shouldClamp(segment, index)) continue;
+      transform.rotation.set(0, segment.axis === "x" ? Math.PI / 2 : 0, 0);
+      transform.updateMatrix();
+      clamps.setMatrixAt(clampIndex++, transform.matrix);
+    }
+    pipe.castShadow = true;
+    pipe.receiveShadow = true;
+    pipe.userData.surfaceType = "metal";
+    pipe.instanceMatrix.needsUpdate = true;
+    clamps.count = clampIndex;
+    clamps.castShadow = true;
+    clamps.receiveShadow = true;
+    clamps.instanceMatrix.needsUpdate = true;
+    this.mazeGroup.add(pipe, clamps);
   }
 
   addEnvironmentalProps(props) {
@@ -199,7 +429,20 @@ export class ThreeRenderer {
       bag: new THREE.MeshStandardMaterial({ color: "#111619", roughness: 0.94 }),
       pot: new THREE.MeshStandardMaterial({ color: "#684537", roughness: 0.92 }),
       potRim: new THREE.MeshStandardMaterial({ color: "#9b6849", roughness: 0.86 }),
-      crate: new THREE.MeshStandardMaterial({ color: "#614a31", roughness: 0.95 })
+      crate: new THREE.MeshStandardMaterial({ color: "#614a31", roughness: 0.95 }),
+      candle: new THREE.MeshStandardMaterial({
+        color: "#d1b892",
+        emissive: "#c75d28",
+        emissiveIntensity: 0.8,
+        roughness: 0.85
+      }),
+      glass: new THREE.MeshStandardMaterial({
+        color: "#718d84",
+        roughness: 0.24,
+        metalness: 0.08,
+        transparent: true,
+        opacity: 0.62
+      })
     };
     const addBox = (parent, geometry, material, position) => {
       const mesh = new THREE.Mesh(geometry, material);
@@ -221,7 +464,9 @@ export class ThreeRenderer {
       propsGroup.add(group);
       prop.mesh = group;
 
-      if (prop.type === "locker" || prop.type === "cabinet") {
+      if (prop.type === "landmark") {
+        this.addFacilityLandmark(group, prop, materials, addBox, boxGeometry);
+      } else if (prop.type === "locker" || prop.type === "cabinet") {
         const locker = prop.type === "locker";
         const width = locker ? 0.72 : 0.78;
         const height = locker ? 2.05 : 1.45;
@@ -345,6 +590,68 @@ export class ThreeRenderer {
         handle.position.y = 0.37;
         group.add(handle);
       }
+    }
+  }
+
+  addFacilityLandmark(group, prop, materials, addBox, boxGeometry) {
+    if (prop.zone === "ritual") {
+      addBox(group, boxGeometry, materials.wood, [0, 0.58, 0])
+        .scale.set(1.05, 0.22, 0.72);
+      addBox(group, boxGeometry, materials.trim, [0, 0.34, 0])
+        .scale.set(0.82, 0.28, 0.54);
+      for (const x of [-0.32, 0, 0.32]) {
+        const candle = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.055, 0.06, 0.24, 8),
+          materials.candle
+        );
+        candle.position.set(x, 0.81, 0);
+        candle.castShadow = true;
+        group.add(candle);
+      }
+      return;
+    }
+
+    if (prop.zone === "medical") {
+      addBox(group, boxGeometry, materials.metal, [0, 0.42, 0])
+        .scale.set(0.82, 0.12, 1.45);
+      addBox(group, boxGeometry, materials.bag, [0, 0.53, 0])
+        .scale.set(0.74, 0.14, 1.32);
+      for (const x of [-0.34, 0.34]) {
+        for (const z of [-0.55, 0.55]) {
+          addBox(group, boxGeometry, materials.rustyMetal, [x, 0.2, z])
+            .scale.set(0.07, 0.4, 0.07);
+        }
+      }
+      return;
+    }
+
+    const consoleMaterial = prop.zone === "storage" || prop.zone === "cargo"
+      ? materials.crate
+      : materials.rustyMetal;
+    addBox(group, boxGeometry, consoleMaterial, [0, 0.48, 0])
+      .scale.set(prop.zone === "cargo" ? 0.96 : 0.76, 0.9, 0.66);
+
+    if (prop.zone === "research") {
+      const vial = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.1, 0.48, 12), materials.glass);
+      vial.position.set(0, 1.18, 0);
+      vial.castShadow = true;
+      group.add(vial);
+    } else if (prop.zone === "utility" || prop.zone === "facility") {
+      const indicatorMaterial = new THREE.MeshBasicMaterial({ color: "#b43e32" });
+      for (const x of [-0.2, 0, 0.2]) {
+        const indicator = new THREE.Mesh(new THREE.SphereGeometry(0.035, 8, 6), indicatorMaterial);
+        indicator.position.set(x, 0.7, 0.34);
+        group.add(indicator);
+      }
+    } else if (prop.zone === "flooded") {
+      const pipe = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.075, 0.075, 0.9, 10),
+        materials.rustyMetal
+      );
+      pipe.rotation.z = Math.PI / 2;
+      pipe.position.set(0, 0.9, 0);
+      pipe.castShadow = true;
+      group.add(pipe);
     }
   }
 
@@ -550,20 +857,98 @@ export class ThreeRenderer {
   }
 
   applySettings(settings) {
-    const pixelRatio = settings.quality === "low"
-      ? Math.min(window.devicePixelRatio, 0.8)
-      : settings.quality === "medium"
-        ? Math.min(window.devicePixelRatio, 1)
-        : Math.min(window.devicePixelRatio, 1.5);
-    this.renderer.setPixelRatio(pixelRatio);
-    this.renderer.toneMappingExposure = settings.brightness;
-    this.renderer.shadowMap.enabled = settings.quality !== "low";
+    const quality = ["low", "medium", "high"].includes(settings.quality)
+      ? settings.quality
+      : DEFAULT_SETTINGS.quality;
+    if (quality !== this.graphicsQuality) this.adaptiveResolutionScale = 1;
+    this.graphicsQuality = quality;
+    this.settings = settings;
+    this.updateRenderResolution();
+    this.renderer.toneMappingExposure = Math.min(2.1, settings.brightness * 1.16);
+    this.renderer.shadowMap.enabled = quality !== "low";
+    const shadowSize = quality === "high" ? 512 : 256;
+    if (this.environmentLight) {
+      this.environmentLight.castShadow = quality !== "low";
+      this.environmentLight.shadow.mapSize.set(shadowSize, shadowSize);
+      this.environmentLight.shadow.needsUpdate = true;
+    }
+    if (this.flashlight) {
+      this.flashlight.castShadow = quality === "high";
+      const flashlightShadowSize = quality === "high" ? 512 : 128;
+      this.flashlight.shadow.mapSize.set(flashlightShadowSize, flashlightShadowSize);
+      this.flashlight.shadow.needsUpdate = true;
+    }
     this.scene.traverse((object) => {
-      if (object.isLight && object.castShadow) {
-        object.castShadow = settings.quality === "high";
+      if (!object.isMesh) return;
+      if (!Object.prototype.hasOwnProperty.call(object.userData, "qualityCastShadow")) {
+        object.userData.qualityCastShadow = object.castShadow;
+        object.userData.qualityReceiveShadow = object.receiveShadow;
       }
+      const castsShadow = object.userData.qualityCastShadow;
+      object.castShadow = quality === "high"
+        ? castsShadow
+        : quality === "medium" && object.userData.surfaceType !== "plaster"
+          ? castsShadow
+          : false;
+      object.receiveShadow = quality !== "low" && object.userData.qualityReceiveShadow;
     });
+    const bumpScale = quality === "high" ? 0.09 : 0.035;
+    for (const material of this.wallMaterials) {
+      const bumpMap = quality === "low" ? null : material.map;
+      if (material.bumpMap !== bumpMap) {
+        material.bumpMap = bumpMap;
+        material.needsUpdate = true;
+      }
+      material.bumpScale = bumpScale;
+    }
+    if (this.floorMaterial) {
+      const bumpMap = quality === "low" ? null : this.floorMaterial.map;
+      if (this.floorMaterial.bumpMap !== bumpMap) {
+        this.floorMaterial.bumpMap = bumpMap;
+        this.floorMaterial.needsUpdate = true;
+      }
+      this.floorMaterial.bumpScale = quality === "high" ? 0.055 : 0.025;
+    }
+    if (this.wetFloorMesh) {
+      this.wetFloorMesh.visible = quality !== "low";
+    }
+    const lightBudgets = { low: 7, medium: 11, high: 16 };
+    const lightIntensity = { low: 0.78, medium: 0.9, high: 1 };
+    for (const [index, lamp] of (this.mazeLights || []).entries()) {
+      const visible = index < lightBudgets[quality];
+      lamp.light.visible = visible;
+      lamp.fixture.visible = visible;
+      lamp.baseIntensity = lamp.originalIntensity * lightIntensity[quality];
+      lamp.emissiveBaseIntensity = 3.2 * lightIntensity[quality];
+    }
     this.reducedFlashing = settings.reducedFlashing;
+  }
+
+  updateRenderResolution() {
+    const targets = {
+      low: { width: 1280, height: 720, maxRatio: 1 },
+      medium: { width: 1600, height: 900, maxRatio: 1.25 },
+      high: { width: 1920, height: 1080, maxRatio: 1.5 }
+    };
+    const target = targets[this.graphicsQuality] || targets.high;
+    const width = Math.max(1, window.innerWidth);
+    const height = Math.max(1, window.innerHeight);
+    const pixelRatio = Math.min(
+      window.devicePixelRatio || 1,
+      target.width / width,
+      target.height / height,
+      target.maxRatio
+    );
+    const renderPixelRatio = Math.max(0.5, pixelRatio * this.adaptiveResolutionScale);
+    if (Math.abs(renderPixelRatio - this.renderPixelRatio) > 0.001) {
+      this.renderer.setPixelRatio(renderPixelRatio);
+      this.renderPixelRatio = renderPixelRatio;
+    }
+    if (width !== this.renderWidth || height !== this.renderHeight) {
+      this.renderer.setSize(width, height, false);
+      this.renderWidth = width;
+      this.renderHeight = height;
+    }
   }
 
   addMazeLights(level) {
@@ -577,13 +962,78 @@ export class ThreeRenderer {
     }
 
     candidates.sort((a, b) => a.seed - b.seed);
-    const positions = [];
+    const nodes = level.architecture?.nodes || [];
+    const positions = nodes.map((node) => ({
+      x: node.x,
+      y: node.y,
+      seed: (node.x * 73856093 ^ node.y * 19349663) >>> 0
+    }));
+    const priorityKeys = new Set([
+      `${Math.floor(level.start.x)},${Math.floor(level.start.y)}`
+    ]);
+    if (nodes.length > 0) {
+      const pathEdges = new Set();
+      const mainPath = level.architecture.mainPath;
+      for (let index = 1; index < mainPath.length; index++) {
+        const left = mainPath[index - 1];
+        const right = mainPath[index];
+        pathEdges.add(`${Math.min(left, right)}:${Math.max(left, right)}`);
+      }
+      for (const edge of level.architecture.edges) {
+        const edgeKey = `${Math.min(edge.from, edge.to)}:${Math.max(edge.from, edge.to)}`;
+        if (!pathEdges.has(edgeKey)) continue;
+        const from = nodes[edge.from];
+        const to = nodes[edge.to];
+        const horizontal = from.row === to.row;
+        const x = horizontal ? Math.floor((from.x + to.x) / 2) : from.x;
+        const y = horizontal ? from.y : Math.floor((from.y + to.y) / 2);
+        if (level.map[y]?.[x] === 0) {
+          positions.push({
+            x,
+            y,
+            seed: (Math.imul(x + 7, 73856093) ^ Math.imul(y + 13, 19349663)) >>> 0
+          });
+          priorityKeys.add(`${x},${y}`);
+        }
+      }
+    }
+    const maximumLights = 16;
     for (const candidate of candidates) {
-      if (positions.length >= 24) break;
+      if (positions.length >= maximumLights) break;
       if (positions.some((light) =>
         Math.hypot(candidate.x - light.x, candidate.y - light.y) < 4.5
       )) continue;
       positions.push(candidate);
+    }
+
+    if (positions.length > maximumLights) {
+      const priorityPositions = positions.filter((candidate) =>
+        priorityKeys.has(`${candidate.x},${candidate.y}`)
+      );
+      const spread = priorityPositions.slice(0, Math.ceil(maximumLights / 2));
+      const selectedKeys = new Set(spread.map((candidate) => `${candidate.x},${candidate.y}`));
+      const remaining = positions
+        .filter((candidate) => !selectedKeys.has(`${candidate.x},${candidate.y}`))
+        .sort((left, right) => left.seed - right.seed);
+      while (spread.length < maximumLights && remaining.length > 0) {
+        let bestIndex = 0;
+        let bestDistance = spread.length === 0 ? -Infinity : -1;
+        for (let index = 0; index < remaining.length; index++) {
+          const candidate = remaining[index];
+          const nearest = spread.length === 0
+            ? -candidate.seed
+            : Math.min(...spread.map((light) =>
+              Math.hypot(candidate.x - light.x, candidate.y - light.y)
+            ));
+          if (nearest > bestDistance) {
+            bestDistance = nearest;
+            bestIndex = index;
+          }
+        }
+        const selected = remaining.splice(bestIndex, 1)[0];
+        spread.push(selected);
+      }
+      positions.splice(0, positions.length, ...spread);
     }
 
     const fixtureGeometry = new THREE.BoxGeometry(0.42, 0.06, 0.24);
@@ -593,7 +1043,7 @@ export class ThreeRenderer {
       const fixtureMaterial = new THREE.MeshStandardMaterial({
         color: "#29252a",
         emissive: color,
-        emissiveIntensity: 2.4,
+        emissiveIntensity: 3.2,
         roughness: 0.72
       });
       const fixture = new THREE.Mesh(fixtureGeometry, fixtureMaterial);
@@ -602,20 +1052,23 @@ export class ThreeRenderer {
 
       const light = new THREE.PointLight(
         color,
-        22 + (seed % 1200) / 100,
-        8,
-        2
+        36 + (seed % 1200) / 100,
+        11,
+        1.8
       );
       light.position.set(x + 0.5, 2.78, y + 0.5);
       this.mazeGroup.add(light);
       this.mazeLights.push({
         light,
+        fixture,
         fixtureMaterial,
         baseIntensity: light.intensity,
+        originalIntensity: light.intensity,
+        emissiveBaseIntensity: 3.2,
         phase: (seed % 628) / 100,
         flickerTime: 0,
-        blinking: seed % 4 === 0,
-        blinkPeriod: 1.4 + (seed % 17) / 10
+        blinking: seed % 12 === 0,
+        blinkPeriod: 1.8 + (seed % 17) / 10
       });
     }
   }
@@ -625,7 +1078,7 @@ export class ThreeRenderer {
     canvas.width = 256;
     canvas.height = 256;
     const context = canvas.getContext("2d");
-    context.fillStyle = "#77727b";
+    context.fillStyle = "#aaa49a";
     context.fillRect(0, 0, canvas.width, canvas.height);
 
     for (let i = 0; i < 5200; i++) {
@@ -706,11 +1159,159 @@ export class ThreeRenderer {
       }
     }
 
+    for (let crack = 0; crack < 6; crack++) {
+      let x = Math.random() * canvas.width;
+      let y = Math.random() * canvas.height;
+      const points = [{ x, y }];
+      const segments = 4 + Math.floor(Math.random() * 5);
+      for (let index = 0; index < segments; index++) {
+        x += (Math.random() - 0.5) * 28;
+        y += 12 + Math.random() * 30;
+        if (y > canvas.height + 8) break;
+        points.push({ x, y });
+      }
+      if (points.length < 3) continue;
+
+      context.beginPath();
+      context.moveTo(points[0].x, points[0].y);
+      for (const point of points.slice(1)) context.lineTo(point.x, point.y);
+      context.strokeStyle = "rgba(25, 21, 19, 0.78)";
+      context.lineWidth = 2 + Math.random() * 2.2;
+      context.lineCap = "round";
+      context.lineJoin = "round";
+      context.stroke();
+
+      context.beginPath();
+      context.moveTo(points[0].x - 1, points[0].y);
+      for (const point of points.slice(1)) context.lineTo(point.x - 1, point.y);
+      context.strokeStyle = "rgba(208, 195, 176, 0.32)";
+      context.lineWidth = 0.9;
+      context.stroke();
+
+      const branch = points[Math.floor(points.length / 2)];
+      context.beginPath();
+      context.moveTo(branch.x, branch.y);
+      context.lineTo(branch.x + (Math.random() - 0.5) * 30, branch.y + 20 + Math.random() * 26);
+      context.strokeStyle = "rgba(25, 21, 19, 0.62)";
+      context.lineWidth = 1.4;
+      context.stroke();
+    }
+
     const texture = new THREE.CanvasTexture(canvas);
     texture.colorSpace = THREE.SRGBColorSpace;
     texture.wrapS = THREE.RepeatWrapping;
     texture.wrapT = THREE.RepeatWrapping;
     return texture;
+  }
+
+  createFloorTexture(level) {
+    const canvas = document.createElement("canvas");
+    canvas.width = 512;
+    canvas.height = 512;
+    const context = canvas.getContext("2d");
+    context.fillStyle = "#68645f";
+    context.fillRect(0, 0, canvas.width, canvas.height);
+
+    for (let i = 0; i < 6200; i++) {
+      const shade = 55 + Math.floor(Math.random() * 85);
+      context.fillStyle = `rgba(${shade}, ${shade - 2}, ${shade - 5}, ${0.025 + Math.random() * 0.08})`;
+      const size = 1 + Math.random() * 4;
+      context.fillRect(
+        Math.random() * canvas.width,
+        Math.random() * canvas.height,
+        size,
+        size
+      );
+    }
+
+    for (let seam = 0; seam <= canvas.width; seam += 128) {
+      context.strokeStyle = "rgba(25, 24, 25, 0.18)";
+      context.lineWidth = 2;
+      context.beginPath();
+      context.moveTo(seam + (Math.random() - 0.5) * 5, 0);
+      context.lineTo(seam + (Math.random() - 0.5) * 5, canvas.height);
+      context.stroke();
+    }
+    for (let seam = 0; seam <= canvas.height; seam += 128) {
+      context.strokeStyle = "rgba(25, 24, 25, 0.16)";
+      context.lineWidth = 2;
+      context.beginPath();
+      context.moveTo(0, seam + (Math.random() - 0.5) * 5);
+      context.lineTo(canvas.width, seam + (Math.random() - 0.5) * 5);
+      context.stroke();
+    }
+
+    for (let stain = 0; stain < 42; stain++) {
+      const x = Math.random() * canvas.width;
+      const y = Math.random() * canvas.height;
+      const radius = 10 + Math.random() * 58;
+      const gradient = context.createRadialGradient(x, y, 1, x, y, radius);
+      const shade = Math.random() < 0.5 ? "35, 40, 35" : "45, 37, 34";
+      gradient.addColorStop(0, `rgba(${shade}, ${0.08 + Math.random() * 0.12})`);
+      gradient.addColorStop(1, `rgba(${shade}, 0)`);
+      context.fillStyle = gradient;
+      context.fillRect(x - radius, y - radius, radius * 2, radius * 2);
+    }
+
+    for (let crack = 0; crack < 18; crack++) {
+      let x = Math.random() * canvas.width;
+      let y = Math.random() * canvas.height;
+      context.beginPath();
+      context.moveTo(x, y);
+      const segments = 2 + Math.floor(Math.random() * 5);
+      for (let index = 0; index < segments; index++) {
+        x += (Math.random() - 0.5) * 38;
+        y += (Math.random() - 0.5) * 38;
+        context.lineTo(x, y);
+      }
+      context.strokeStyle = "rgba(24, 22, 21, 0.5)";
+      context.lineWidth = 1 + Math.random() * 1.8;
+      context.stroke();
+    }
+
+    const texture = new THREE.CanvasTexture(canvas);
+    texture.colorSpace = THREE.SRGBColorSpace;
+    texture.wrapS = THREE.RepeatWrapping;
+    texture.wrapT = THREE.RepeatWrapping;
+    texture.repeat.set(level.width / 8, level.height / 8);
+    texture.anisotropy = Math.min(4, this.renderer.capabilities.getMaxAnisotropy());
+    return texture;
+  }
+
+  createFloorBloodMaterial() {
+    const canvas = document.createElement("canvas");
+    canvas.width = 128;
+    canvas.height = 128;
+    const context = canvas.getContext("2d");
+    const stain = context.createRadialGradient(64, 64, 3, 64, 64, 55);
+    stain.addColorStop(0, "rgba(93, 5, 13, 0.85)");
+    stain.addColorStop(0.55, "rgba(77, 4, 12, 0.66)");
+    stain.addColorStop(1, "rgba(52, 4, 10, 0)");
+    context.fillStyle = stain;
+    context.beginPath();
+    context.ellipse(64, 64, 48, 30, -0.18, 0, Math.PI * 2);
+    context.fill();
+    context.fillStyle = "rgba(82, 5, 13, 0.68)";
+    for (let i = 0; i < 28; i++) {
+      const x = 25 + Math.random() * 78;
+      const y = 28 + Math.random() * 70;
+      const radius = 1 + Math.random() * 3;
+      context.beginPath();
+      context.ellipse(x, y, radius, radius * 0.7, Math.random(), 0, Math.PI * 2);
+      context.fill();
+    }
+
+    const texture = new THREE.CanvasTexture(canvas);
+    texture.colorSpace = THREE.SRGBColorSpace;
+    return new THREE.MeshBasicMaterial({
+      map: texture,
+      transparent: true,
+      alphaTest: 0.02,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      polygonOffset: true,
+      polygonOffsetFactor: -1
+    });
   }
 
   createBloodMaterials() {
@@ -778,51 +1379,141 @@ export class ThreeRenderer {
     });
   }
 
-  addBloodDecals(level, wallCells, materials) {
+  addBloodDecals(level, wallCells, materials, floorMaterial) {
     const decalGeometry = new THREE.PlaneGeometry(1, 1);
+    const instances = materials.map(() => []);
+    const floorInstances = [];
+    const transform = new THREE.Object3D();
     const faceDirections = [
       { dx: 0, dy: 1, angle: 0, axis: "z", sign: 1 },
       { dx: 0, dy: -1, angle: Math.PI, axis: "z", sign: -1 },
       { dx: 1, dy: 0, angle: Math.PI / 2, axis: "x", sign: 1 },
       { dx: -1, dy: 0, angle: -Math.PI / 2, axis: "x", sign: -1 }
     ];
+    const addWallInstance = (materialIndex, x, y, z, width, height, angle) => {
+      transform.position.set(x, y, z);
+      transform.rotation.set(0, angle, 0);
+      transform.scale.set(width, height, 1);
+      transform.updateMatrix();
+      instances[materialIndex].push(transform.matrix.clone());
+    };
 
+    const storyCenters = [
+      ...(level.keys || []).map((key) => ({ x: key.x, y: key.y })),
+      ...(level.architecture?.nodes || [])
+        .filter((node) => ["ritual", "nest", "medical"].includes(node.zone))
+        .map((node) => ({ x: node.x + 0.5, y: node.y + 0.5 }))
+    ];
+    const candidates = [];
     for (const { x, y } of wallCells) {
-      for (const face of faceDirections) {
-        if (level.map[y + face.dy]?.[x + face.dx] === 1 || Math.random() > 0.42) {
-          continue;
+      for (let faceIndex = 0; faceIndex < faceDirections.length; faceIndex++) {
+        const face = faceDirections[faceIndex];
+        const adjacentX = x + face.dx;
+        const adjacentY = y + face.dy;
+        if (level.map[adjacentY]?.[adjacentX] !== 0) continue;
+
+        const seed = (Math.imul(x + 23, 73856093) ^
+          Math.imul(y + 31, 19349663) ^
+          Math.imul(faceIndex + 7, 83492791)) >>> 0;
+        const zone = level.architecture?.zoneMap?.[adjacentY]?.[adjacentX];
+        let distance = Infinity;
+        for (const center of storyCenters) {
+          distance = Math.min(distance, Math.hypot(center.x - adjacentX - 0.5, center.y - adjacentY - 0.5));
         }
 
-        const decal = new THREE.Mesh(
-          decalGeometry,
-          materials[Math.floor(Math.random() * materials.length)]
-        );
-        const width = 0.28 + Math.random() * 0.5;
-        const height = 0.38 + Math.random() * 0.9;
-        decal.scale.set(width, height, 1);
-        decal.position.set(x + 0.5, 0.35 + Math.random() * 2.15, y + 0.5);
-        if (face.axis === "x") {
-          decal.position.x += face.sign * 0.506;
-          decal.rotation.y = face.angle;
-        } else {
-          decal.position.z += face.sign * 0.506;
-          decal.rotation.y = face.angle;
-        }
-        this.mazeGroup.add(decal);
-
-        if (Math.random() < 0.22) {
-          const second = decal.clone();
-          second.material = materials[Math.floor(Math.random() * materials.length)];
-          second.scale.set(width * 0.55, height * 0.55, 1);
-          second.position.y = Math.max(0.25, decal.position.y - height * 0.4);
-          if (face.axis === "x") {
-            second.position.z += (Math.random() - 0.5) * 0.18;
-          } else {
-            second.position.x += (Math.random() - 0.5) * 0.18;
-          }
-          this.mazeGroup.add(second);
-        }
+        const ritualWall = zone === "ritual";
+        const importantZone = zone === "medical" || zone === "nest";
+        const chance = ritualWall ? 0.38
+          : distance < 3 ? 0.32
+            : importantZone ? 0.14
+              : distance < 7 ? 0.1
+                : 0.015;
+        if (seed / 0x100000000 >= chance) continue;
+        candidates.push({
+          x,
+          y,
+          face,
+          seed,
+          priority: ritualWall || distance < 3 ? 0 : importantZone || distance < 7 ? 1 : 2
+        });
       }
+    }
+    candidates.sort((left, right) =>
+      left.priority - right.priority || left.seed - right.seed
+    );
+    const decalLimit = Math.min(
+      180,
+      Math.max(48, Math.floor(level.width * level.height / 30))
+    );
+    let decalCount = 0;
+    for (const candidate of candidates) {
+      if (decalCount >= decalLimit) break;
+      const { x, y, face, seed } = candidate;
+      const width = 0.28 + ((seed >>> 7) % 500) / 1000;
+      const height = 0.38 + ((seed >>> 17) % 900) / 1000;
+      const positionX = x + 0.5 + (face.axis === "x" ? face.sign * 0.506 : 0);
+      const positionY = 0.35 + ((seed >>> 12) % 2150) / 1000;
+      const positionZ = y + 0.5 + (face.axis === "z" ? face.sign * 0.506 : 0);
+      const materialIndex = seed % materials.length;
+      addWallInstance(materialIndex, positionX, positionY, positionZ, width, height, face.angle);
+      decalCount++;
+
+      if (seed % 9 === 0 && decalCount < decalLimit) {
+        const offset = (((seed >>> 22) % 100) / 100 - 0.5) * 0.16;
+        addWallInstance(
+          materialIndex,
+          positionX + (face.axis === "z" ? offset : 0),
+          Math.max(0.25, positionY - height * 0.4),
+          positionZ + (face.axis === "x" ? offset : 0),
+          width * 0.55,
+          height * 0.55,
+          face.angle
+        );
+        decalCount++;
+      }
+    }
+
+    instances.forEach((matrices, materialIndex) => {
+      if (matrices.length === 0) return;
+      const decals = new THREE.InstancedMesh(decalGeometry, materials[materialIndex], matrices.length);
+      matrices.forEach((matrix, index) => decals.setMatrixAt(index, matrix));
+      decals.instanceMatrix.needsUpdate = true;
+      decals.computeBoundingSphere();
+      this.mazeGroup.add(decals);
+    });
+
+    const floorCenters = [
+      ...(level.keys || []).map((key) => ({ x: key.x, y: key.y })),
+      ...(level.architecture?.nodes || [])
+        .filter((node) => node.zone === "ritual")
+        .map((node) => ({ x: node.x + 0.5, y: node.y + 0.5 }))
+    ].filter((center) => level.map[Math.floor(center.y)]?.[Math.floor(center.x)] === 0)
+      .slice(0, 10);
+    for (const [index, center] of floorCenters.entries()) {
+      const seed = (Math.imul(index + 11, 73856093) ^
+        Math.imul(Math.floor(center.x) + 13, 19349663) ^
+        Math.imul(Math.floor(center.y) + 17, 83492791)) >>> 0;
+      transform.position.set(center.x, 0.02, center.y);
+      transform.rotation.set(-Math.PI / 2, 0, 0);
+      transform.scale.set(
+        0.55 + ((seed >>> 8) % 65) / 100,
+        0.36 + ((seed >>> 16) % 45) / 100,
+        1
+      );
+      transform.updateMatrix();
+      floorInstances.push(transform.matrix.clone());
+    }
+    if (floorInstances.length > 0) {
+      const stains = new THREE.InstancedMesh(
+        decalGeometry,
+        floorMaterial,
+        floorInstances.length
+      );
+      floorInstances.forEach((matrix, index) => stains.setMatrixAt(index, matrix));
+      stains.instanceMatrix.needsUpdate = true;
+      stains.computeBoundingSphere();
+      stains.userData.surfaceType = "blood";
+      this.mazeGroup.add(stains);
     }
   }
 
@@ -836,15 +1527,31 @@ export class ThreeRenderer {
   loadEnemyModel() {
     this.enemyModelLoading = new Promise((resolve, reject) => {
       new GLTFLoader().load(
-        "/dist/models/aswang.gltf",
+        aswangModelUrl,
         (gltf) => {
           this.enemyModelTemplate = gltf;
+          gltf.scene.updateMatrixWorld(true);
+          const modelBounds = new THREE.Box3().setFromObject(gltf.scene, true);
+          this.enemyGroundOffset = Math.max(0, -modelBounds.min.y * ASWANG_SCALE);
           resolve(gltf);
         },
         undefined,
         reject
       );
     });
+  }
+
+  enemyAnimationFor(state) {
+    const animations = this.enemyModelTemplate?.animations || [];
+    const find = (name) => animations.find((clip) => clip.name === name);
+    const walk = find("Walk");
+    const idle = find("Idle");
+    return state === "CHASE" ? find("Run") || walk || idle : walk || idle;
+  }
+
+  enemyAnimationSpeed(state, clip) {
+    if (state === "CHASE") return clip.name === "Run" ? 1.2 : 1.9;
+    return clip.name === "Walk" ? 1.12 : 1;
   }
 
   syncPlayer(player, grabbedEnemy = null) {
@@ -1376,8 +2083,8 @@ export class ThreeRenderer {
     for (const enemy of enemies) {
       let model = this.enemyMeshes.get(enemy);
       if (!model && this.enemyModelTemplate) {
-        model = this.enemyModelTemplate.scene.clone(true);
-        model.scale.setScalar(1);
+        model = cloneSkinnedModel(this.enemyModelTemplate.scene);
+        model.scale.setScalar(ASWANG_SCALE);
         model.traverse((object) => {
           if (object.isMesh) {
             object.castShadow = true;
@@ -1388,38 +2095,30 @@ export class ThreeRenderer {
         this.enemyMeshes.set(enemy, model);
 
         const mixer = new THREE.AnimationMixer(model);
-        const walk = this.enemyModelTemplate.animations.find(
-          (clip) => clip.name === "Walk"
-        );
-        const idle = this.enemyModelTemplate.animations.find(
-          (clip) => clip.name === "Idle"
-        );
-        const action = mixer.clipAction(walk || idle);
+        const clip = this.enemyAnimationFor(enemy.state);
+        const action = clip ? mixer.clipAction(clip) : null;
         action?.play();
         this.enemyMixers.set(enemy, mixer);
         this.enemyActions.set(enemy, action);
       }
 
       if (model) {
-        model.position.set(enemy.x, 0, enemy.y);
+        model.position.set(enemy.x, this.enemyGroundOffset, enemy.y);
         model.rotation.y = -enemy.facing + Math.PI / 2;
 
         const mixer = this.enemyMixers.get(enemy);
         if (mixer) {
-          const walk = this.enemyModelTemplate?.animations.find(
-            (clip) => clip.name === "Walk"
-          );
-          const clip = walk;
+          const clip = this.enemyAnimationFor(enemy.state);
           if (clip) {
             const activeAction = this.enemyActions.get(enemy);
             if (activeAction?.getClip() !== clip) {
               mixer.stopAllAction();
               const nextAction = mixer.clipAction(clip);
-              nextAction.setEffectiveTimeScale(enemy.state === "CHASE" ? 1.75 : 1);
+              nextAction.setEffectiveTimeScale(this.enemyAnimationSpeed(enemy.state, clip));
               nextAction.play();
               this.enemyActions.set(enemy, nextAction);
             } else {
-              activeAction.setEffectiveTimeScale(enemy.state === "CHASE" ? 1.75 : 1);
+              activeAction.setEffectiveTimeScale(this.enemyAnimationSpeed(enemy.state, clip));
             }
           }
         }
@@ -1429,6 +2128,7 @@ export class ThreeRenderer {
 
   update(dt, enemies, movement = {}) {
     this.elapsed += dt;
+    this.updateAdaptiveResolution(dt);
     this.updateTransientEffects(dt);
     if (this.exitDoorLeaf) {
       this.exitDoorAngle +=
@@ -1438,25 +2138,29 @@ export class ThreeRenderer {
     const targetMovement = Math.max(0, Math.min(1, movement.intensity || 0));
     this.movementBlend +=
       (targetMovement - this.movementBlend) * (1 - Math.exp(-dt * 12));
+    const targetSprint = movement.sprinting ? targetMovement : 0;
+    this.sprintBlend +=
+      (targetSprint - this.sprintBlend) * (1 - Math.exp(-dt * 8));
     if (this.movementBlend > 0.01) {
       this.movementPhase += dt * (movement.sprinting ? 11.5 : 8.5);
     }
 
     const stride = this.movementPhase;
     const walkBob = Math.sin(stride * 2);
-    const sprintScale = movement.sprinting ? 1.45 : 1;
+    const sprintScale = 1 + this.sprintBlend * 0.45;
     const bobAmount = this.movementBlend * sprintScale;
+    const runningAmount = this.sprintBlend * this.movementBlend;
     this.viewModelRecoil = Math.max(0, this.viewModelRecoil - dt * 0.9);
     this.viewModel.position.set(
-      0.42 + Math.sin(stride) * 0.025 * bobAmount,
-      -0.42 + Math.abs(walkBob) * 0.018 * bobAmount +
+      0.42 + Math.sin(stride) * 0.04 * bobAmount,
+      -0.42 + Math.abs(walkBob) * 0.024 * bobAmount +
         Math.sin(this.elapsed * 3.2) * 0.003,
-      -0.78 + this.viewModelRecoil + Math.cos(stride) * 0.012 * bobAmount
+      -0.78 + this.viewModelRecoil + Math.cos(stride) * 0.02 * bobAmount
     );
     this.viewModel.rotation.set(
-      Math.cos(stride) * 0.025 * bobAmount,
-      Math.sin(stride) * 0.018 * bobAmount,
-      Math.sin(stride) * 0.045 * bobAmount
+      Math.cos(stride) * 0.045 * bobAmount,
+      Math.sin(stride) * 0.025 * bobAmount,
+      Math.sin(stride) * 0.085 * bobAmount
     );
     if (movement.reloading && this.weaponParts) {
       const progress = Math.max(0, Math.min(1, movement.reloadProgress || 0));
@@ -1480,12 +2184,17 @@ export class ThreeRenderer {
       this.finishReload();
     }
     this.camera.position.y =
-      this.cameraBaseY + walkBob * 0.018 * bobAmount;
+      this.cameraBaseY + walkBob * 0.018 * bobAmount +
+        Math.cos(stride * 2) * 0.022 * runningAmount;
+    this.camera.translateX(Math.sin(stride) * 0.012 * runningAmount);
     this.camera.position.x += (Math.random() - 0.5) * this.cameraKick * 0.025;
-    this.camera.rotateX(this.cameraKick * 0.85);
+    this.camera.rotateX(
+      this.cameraKick * 0.85 + Math.sin(stride * 2) * 0.009 * runningAmount
+    );
     this.cameraKick = Math.max(0, this.cameraKick - dt * 0.28);
     this.camera.rotateZ(
-      (movement.strafe || 0) * -0.018 * this.movementBlend
+      (movement.strafe || 0) * -0.018 * this.movementBlend +
+        Math.sin(stride) * 0.006 * runningAmount
     );
     if (movement.flashlightOn) {
       const charge = Math.max(0, movement.flashlightCharge ?? 100);
@@ -1511,9 +2220,11 @@ export class ThreeRenderer {
       mixer.update(dt);
     }
     for (const lamp of this.mazeLights || []) {
+      if (!lamp.light.visible) continue;
+      const emissiveIntensity = lamp.emissiveBaseIntensity;
       if (this.reducedFlashing) {
         lamp.light.intensity = lamp.baseIntensity * 0.9;
-        lamp.fixtureMaterial.emissiveIntensity = 2.4 * 0.9;
+        lamp.fixtureMaterial.emissiveIntensity = emissiveIntensity * 0.9;
         continue;
       }
       if (lamp.blinking) {
@@ -1521,7 +2232,7 @@ export class ThreeRenderer {
         const isOn = blinkPhase < lamp.blinkPeriod * 0.68;
         const intensity = isOn ? 1 : 0.035;
         lamp.light.intensity = lamp.baseIntensity * intensity;
-        lamp.fixtureMaterial.emissiveIntensity = 2.4 * intensity;
+        lamp.fixtureMaterial.emissiveIntensity = emissiveIntensity * intensity;
         continue;
       }
 
@@ -1534,7 +2245,7 @@ export class ThreeRenderer {
         ? 0.18
         : 0.9 + Math.sin(this.elapsed * 1.7 + lamp.phase) * 0.1;
       lamp.light.intensity = lamp.baseIntensity * flicker;
-      lamp.fixtureMaterial.emissiveIntensity = 2.4 * flicker;
+      lamp.fixtureMaterial.emissiveIntensity = emissiveIntensity * flicker;
     }
     if (this.flickerLight) {
       if (this.reducedFlashing) {
@@ -1552,7 +2263,26 @@ export class ThreeRenderer {
   resize() {
     this.camera.aspect = window.innerWidth / window.innerHeight;
     this.camera.updateProjectionMatrix();
-    this.renderer.setSize(window.innerWidth, window.innerHeight);
+    this.updateRenderResolution();
+  }
+
+  updateAdaptiveResolution(dt) {
+    if (dt <= 0 || dt > 0.25) return;
+    this.resolutionSampleElapsed += dt;
+    this.resolutionSampleFrames++;
+    if (this.resolutionSampleElapsed < 2) return;
+
+    const fps = this.resolutionSampleFrames / this.resolutionSampleElapsed;
+    this.resolutionSampleElapsed = 0;
+    this.resolutionSampleFrames = 0;
+    const nextScale = fps < 34
+      ? Math.max(0.65, this.adaptiveResolutionScale * 0.88)
+      : fps > 55
+        ? Math.min(1, this.adaptiveResolutionScale + 0.04)
+        : this.adaptiveResolutionScale;
+    if (nextScale === this.adaptiveResolutionScale) return;
+    this.adaptiveResolutionScale = nextScale;
+    this.updateRenderResolution();
   }
 
   render() {

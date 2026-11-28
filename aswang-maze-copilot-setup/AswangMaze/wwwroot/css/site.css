@@ -5,13 +5,12 @@ body {
 .game-test-page {
   margin: 0;
   overflow: hidden;
-  background: #050505;
+  background: #141216;
 }
 
 #game-canvas {
   display: block;
-  image-rendering: pixelated;
-  image-rendering: crisp-edges;
+  image-rendering: auto;
 }
 
 #horror-vignette {
@@ -19,7 +18,7 @@ body {
   z-index: 4;
   inset: 0;
   pointer-events: none;
-  background: radial-gradient(ellipse at center, transparent 38%, rgba(0, 0, 0, 0.62) 100%);
+  background: radial-gradient(ellipse at center, transparent 48%, rgba(0, 0, 0, 0.28) 100%);
 }
 
 #horror-vignette::after {
